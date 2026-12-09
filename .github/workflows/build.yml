@@ -1,0 +1,472 @@
+name: Build Leopar Client
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.2.0
+
+      - name: Base projeyi al
+        run: |
+          if [ -f LeoparClient-v1.zip ]; then
+            cp LeoparClient-v1.zip base.zip
+          elif [ -f leopar-client.zip ]; then
+            cp leopar-client.zip base.zip
+          else
+            curl -fsSL -o base.zip "https://github.com/Colde00003148/leopaecliat/raw/main/leopar-client.zip" || {
+              echo "Base zip indirilemedi"
+              exit 1
+            }
+          fi
+          unzip -q base.zip -d proje
+          GRADLE_FILE=$(find proje -name build.gradle | head -n 1)
+          if [ -z "$GRADLE_FILE" ]; then
+            echo "Zip icinde build.gradle bulunamadi"
+            exit 1
+          fi
+          echo "PROJE_DIR=$(dirname "$GRADLE_FILE")" >> "$GITHUB_ENV"
+
+      - name: Kodu guncelle
+        run: |
+          J="$PROJE_DIR/src/main/java/net/leopar/client"
+          sed -i 's/GLFW_KEY_RIGHT_SHIFT/GLFW_KEY_K/' "$J/LeoparClient.java"
+          sed -i 's/VERSION = "[0-9.]*"/VERSION = "1.1.1"/' "$J/LeoparClient.java"
+          sed -i 's/^mod_version=.*/mod_version=1.1.1/' "$PROJE_DIR/gradle.properties"
+          cat > "$PROJE_DIR/src/main/java/net/leopar/client/gui/LeoparButton.java" << 'LEOPAR_EOF'
+          package net.leopar.client.gui;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+
+          /** Dark button with a gold outline on hover. */
+          public class LeoparButton extends ButtonWidget {
+              private boolean selected;
+
+              public LeoparButton(int x, int y, int w, int h, net.minecraft.text.Text label, PressAction onPress) {
+                  super(x, y, w, h, label, onPress, DEFAULT_NARRATION_SUPPLIER);
+              }
+
+              public LeoparButton selected(boolean selected) {
+                  this.selected = selected;
+                  return this;
+              }
+
+              // 1.21.11: PressableWidget.renderWidget is final, visuals are drawn in drawIcon.
+              @Override
+              public void drawIcon(DrawContext ctx, int mouseX, int mouseY, float delta) {
+                  boolean hover = this.isHovered() && this.active;
+                  int bg = selected ? 0xFF2B2111 : hover ? Theme.PANEL_LIGHT : Theme.PANEL;
+                  int border = selected || hover ? Theme.GOLD : Theme.GOLD_DARK;
+                  int textColor = !this.active ? Theme.MUTED : (selected || hover ? Theme.GOLD : Theme.TEXT);
+
+                  int x = getX();
+                  int y = getY();
+                  ctx.fill(x, y, x + getWidth(), y + getHeight(), bg);
+                  Theme.border(ctx, x, y, getWidth(), getHeight(), border);
+
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  String label = getMessage().getString();
+                  int tx = x + (getWidth() - mc.textRenderer.getWidth(label)) / 2;
+                  int ty = y + (getHeight() - 8) / 2;
+                  ctx.drawText(mc.textRenderer, label, tx, ty, textColor, true);
+              }
+          }
+          LEOPAR_EOF
+          cat > "$PROJE_DIR/src/main/java/net/leopar/client/module/EspModule.java" << 'LEOPAR_EOF'
+          package net.leopar.client.module;
+
+          import net.minecraft.client.MinecraftClient;
+
+          /**
+           * Player ESP: other players get the vanilla glow outline, which is drawn through walls.
+           * The actual work is done by EntityMixin (it forces Entity#isGlowing on the client).
+           * Purely client-side (nothing is sent to the server). Most servers treat this as cheating,
+           * so it is off in every default profile.
+           */
+          public class EspModule extends LeoparModule {
+              private static boolean active;
+
+              public EspModule() {
+                  super("esp", "Oyuncu ESP", "Oyuncuları duvar arkasından parlak çerçeveyle gösterir (çoğu sunucu yasaklar)",
+                          false, 0, 0, false);
+              }
+
+              /** Cached once per tick so the mixin stays cheap. */
+              public static boolean active() {
+                  return active;
+              }
+
+              @Override
+              public void onTick(MinecraftClient client) {
+                  active = isEnabled() && client.world != null && client.player != null;
+              }
+          }
+          LEOPAR_EOF
+          cat > "$PROJE_DIR/src/main/java/net/leopar/client/mixin/EntityMixin.java" << 'LEOPAR_EOF'
+          package net.leopar.client.mixin;
+
+          import net.leopar.client.module.EspModule;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.AbstractClientPlayerEntity;
+          import net.minecraft.entity.Entity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          /** Player ESP: other players always count as glowing on the client while the module is on. */
+          @Mixin(Entity.class)
+          public abstract class EntityMixin {
+              @Inject(method = "isGlowing", at = @At("HEAD"), cancellable = true)
+              private void leopar$esp(CallbackInfoReturnable<Boolean> cir) {
+                  // AbstractClientPlayerEntity only exists on the client, so a singleplayer server is never touched
+                  if (EspModule.active()
+                          && (Object) this instanceof AbstractClientPlayerEntity
+                          && (Object) this != MinecraftClient.getInstance().player) {
+                      cir.setReturnValue(true);
+                  }
+              }
+          }
+          LEOPAR_EOF
+          cat > "$PROJE_DIR/src/main/resources/leopar.mixins.json" << 'LEOPAR_EOF'
+          {
+            "required": true,
+            "minVersion": "0.8",
+            "package": "net.leopar.client.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": [
+              "SplashOverlayMixin",
+              "EntityMixin"
+            ],
+            "injectors": {
+              "defaultRequire": 1
+            }
+          }
+          LEOPAR_EOF
+          cat > "$PROJE_DIR/src/main/java/net/leopar/client/module/ModuleManager.java" << 'LEOPAR_EOF'
+          package net.leopar.client.module;
+
+          import net.leopar.client.config.ModuleState;
+          import net.leopar.client.gui.HudEditorScreen;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public final class ModuleManager {
+              public static final List<LeoparModule> ALL = new ArrayList<>();
+
+              private ModuleManager() {
+              }
+
+              public static void init() {
+                  ALL.clear();
+                  ALL.add(new FpsModule());
+                  ALL.add(new CpsModule());
+                  ALL.add(new PingModule());
+                  ALL.add(new CoordsModule());
+                  ALL.add(new ComboModule());
+                  ALL.add(new KeystrokesModule());
+                  ALL.add(new ArmorModule());
+                  ALL.add(new ZoomModule());
+                  ALL.add(new FullbrightModule());
+                  ALL.add(new EspModule());
+                  ALL.add(new KillAuraModule());
+                  ALL.add(new TargetInfoModule());
+              }
+
+              public static void tick(MinecraftClient client) {
+                  for (LeoparModule m : ALL) {
+                      m.onTick(client);
+                  }
+              }
+
+              public static void renderHud(DrawContext ctx) {
+                  MinecraftClient c = MinecraftClient.getInstance();
+                  CpsTracker.poll(c);
+                  if (c.player == null || c.options.hudHidden || c.currentScreen instanceof HudEditorScreen) {
+                      return; // the editor draws the modules itself
+                  }
+                  for (LeoparModule m : ALL) {
+                      if (m.hud && m.isEnabled()) {
+                          ModuleState s = m.state();
+                          m.render(ctx, c, s.x, s.y, false);
+                      }
+                  }
+              }
+          }
+          LEOPAR_EOF
+          cat > "$PROJE_DIR/src/main/java/net/leopar/client/module/KillAuraModule.java" << 'LEOPAR_EOF'
+          package net.leopar.client.module;
+
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.math.Vec3d;
+
+          import java.io.IOException;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.HashSet;
+          import java.util.Locale;
+          import java.util.Set;
+          import java.util.stream.Collectors;
+
+          /**
+           * Basic test-only player aura for a private world/server.
+           * Remote multiplayer use is restricted to addresses explicitly listed in
+           * config/leopar/test-servers.txt. This module does not bypass server checks.
+           */
+          public final class KillAuraModule extends LeoparModule {
+              /** The owner's own server; always allowed, no need to list it in test-servers.txt. */
+              private static final String DEFAULT_SERVER = "leoparbox.mcgiris.online";
+              private static final double RANGE = 3.2D;
+              private static final double MIN_LOOK_DOT = Math.cos(Math.toRadians(55.0D));
+              private static final Path ALLOWLIST_FILE = FabricLoader.getInstance()
+                      .getConfigDir().resolve("leopar").resolve("test-servers.txt");
+
+              private Set<String> allowedServers = Set.of(DEFAULT_SERVER);
+              private int refreshInTicks;
+
+              public KillAuraModule() {
+                  super("killaura", "KillAura", "Özel test dünyasında görüş konisindeki oyuncuya saldırır", false, 0, 0, false);
+              }
+
+              @Override
+              public void onTick(MinecraftClient client) {
+                  if (refreshInTicks-- <= 0) {
+                      refreshAllowedServers();
+                      refreshInTicks = 40;
+                  }
+
+                  if (!isEnabled()
+                          || client.player == null
+                          || client.world == null
+                          || client.interactionManager == null
+                          || client.currentScreen != null
+                          || !isAllowedTestWorld(client)
+                          || client.player.getAttackCooldownProgress(0.0F) < 1.0F) {
+                      return;
+                  }
+
+                  PlayerEntity target = findTarget(client);
+                  if (target == null) {
+                      return;
+                  }
+
+                  // Use the normal client attack interaction; no packet spoofing or cooldown bypass.
+                  client.interactionManager.attackEntity(client.player, target);
+                  client.player.swingHand(Hand.MAIN_HAND);
+              }
+
+              private PlayerEntity findTarget(MinecraftClient client) {
+                  PlayerEntity self = client.player;
+                  Vec3d look = self.getRotationVec(1.0F).normalize();
+                  double maxDistanceSquared = RANGE * RANGE;
+                  double nearestDistanceSquared = maxDistanceSquared;
+                  PlayerEntity nearest = null;
+
+                  for (PlayerEntity candidate : client.world.getPlayers()) {
+                      if (candidate == self || candidate.isRemoved() || candidate.isSpectator() || candidate.isCreative()) {
+                          continue;
+                      }
+
+                      double distanceSquared = self.squaredDistanceTo(candidate);
+                      if (distanceSquared > maxDistanceSquared || distanceSquared >= nearestDistanceSquared) {
+                          continue;
+                      }
+
+                      Vec3d direction = candidate.getBoundingBox().getCenter().subtract(self.getEyePos());
+                      if (direction.lengthSquared() < 1.0E-7D) {
+                          continue;
+                      }
+                      if (look.dotProduct(direction.normalize()) < MIN_LOOK_DOT) {
+                          continue;
+                      }
+                      if (!self.canSee(candidate)) {
+                          continue;
+                      }
+
+                      nearestDistanceSquared = distanceSquared;
+                      nearest = candidate;
+                  }
+                  return nearest;
+              }
+
+              private boolean isAllowedTestWorld(MinecraftClient client) {
+                  if (client.isInSingleplayer()) {
+                      return true;
+                  }
+                  if (client.getCurrentServerEntry() == null) {
+                      return false;
+                  }
+
+                  String address = normalize(client.getCurrentServerEntry().address);
+                  if (address.isEmpty()) {
+                      return false;
+                  }
+                  return allowedServers.contains(address) || allowedServers.contains(hostWithoutPort(address));
+              }
+
+              private void refreshAllowedServers() {
+                  try {
+                      Files.createDirectories(ALLOWLIST_FILE.getParent());
+                      if (Files.notExists(ALLOWLIST_FILE)) {
+                          Files.writeString(ALLOWLIST_FILE,
+                                  "# Leopar Client - private test servers only\n"
+                                          + "# Add one server address per line, exactly as shown in the server list.\n"
+                                          + "# Examples: localhost:25565 or play.example.net\n",
+                                  StandardCharsets.UTF_8);
+                      }
+                      try (var lines = Files.lines(ALLOWLIST_FILE, StandardCharsets.UTF_8)) {
+                          allowedServers = lines
+                                  .map(String::trim)
+                                  .filter(line -> !line.isEmpty() && !line.startsWith("#"))
+                                  .map(KillAuraModule::normalize)
+                                  .filter(line -> !line.isEmpty())
+                                  .collect(Collectors.toCollection(HashSet::new));
+                          allowedServers.add(DEFAULT_SERVER);
+                      }
+                  } catch (IOException e) {
+                      allowedServers = Set.of(DEFAULT_SERVER);
+                  }
+              }
+
+              private static String normalize(String value) {
+                  return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+              }
+
+              private static String hostWithoutPort(String address) {
+                  if (address.startsWith("[")) {
+                      int closingBracket = address.indexOf(']');
+                      return closingBracket > 0 ? address.substring(0, closingBracket + 1) : address;
+                  }
+                  int colon = address.lastIndexOf(':');
+                  return colon > 0 && address.indexOf(':') == colon ? address.substring(0, colon) : address;
+              }
+          }
+          LEOPAR_EOF
+          cat > "$PROJE_DIR/src/main/java/net/leopar/client/module/TargetInfoModule.java" << 'LEOPAR_EOF'
+          package net.leopar.client.module;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.util.hit.EntityHitResult;
+
+          /** Shows information about the player currently under the crosshair; does not rotate or attack. */
+          public final class TargetInfoModule extends TextHudModule {
+              public TargetInfoModule() {
+                  super("target_info", "Hedef Bilgisi", "Nişangâhtaki oyuncunun adını ve mesafesini gösterir", 4, 88);
+              }
+
+              @Override
+              protected String text(MinecraftClient client, boolean preview) {
+                  if (preview) return "HEDEF Leopar | 3.2m";
+                  if (client.player == null || !(client.crosshairTarget instanceof EntityHitResult hit)) {
+                      return "HEDEF —";
+                  }
+                  Entity entity = hit.getEntity();
+                  if (!(entity instanceof PlayerEntity target) || target == client.player) {
+                      return "HEDEF —";
+                  }
+                  double distance = client.player.distanceTo(target);
+                  return "HEDEF " + target.getName().getString() + " | " + String.format(java.util.Locale.ROOT, "%.1fm", distance);
+              }
+          }
+          LEOPAR_EOF
+          cat > "$PROJE_DIR/src/main/java/net/leopar/client/gui/LeoparMenuScreen.java" << 'LEOPAR_EOF'
+          package net.leopar.client.gui;
+
+          import net.leopar.client.LeoparClient;
+          import net.leopar.client.config.ProfileManager;
+          import net.leopar.client.module.LeoparModule;
+          import net.leopar.client.module.ModuleManager;
+          import net.minecraft.client.gl.RenderPipelines;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.text.Text;
+
+          import java.util.List;
+
+          /** Tabbed Leopar menu: modules, profiles, HUD editor, about. Opens with K (rebindable in Controls). */
+          public class LeoparMenuScreen extends Screen {
+              private enum Tab {
+                  MODULES("MODÜLLER"),
+                  PROFILES("PROFİLLER"),
+                  HUD("HUD"),
+                  ABOUT("HAKKINDA");
+
+                  final String label;
+
+                  Tab(String label) {
+                      this.label = label;
+                  }
+              }
+
+              private static Tab lastTab = Tab.MODULES;
+              private static final int SIDEBAR = 100;
+
+              private final Screen parent;
+              private int wx;
+              private int wy;
+              private int ww;
+              private int wh;
+              private TextFieldWidget nameField;
+              private String message = "";
+              private int moduleScroll;
+
+              public LeoparMenuScreen(Screen parent) {
+                  super(Text.literal("Leopar Menüsü"));
+                  this.parent = parent;
+              }
+
+              @Override
+              public boolean shouldPause() {
+                  return false;
+              }
+
+              @Override
+              public void close() {
+                  this.client.setScreen(parent);
+              }
+
+              @Override
+              public void removed() {
+                  ProfileManager.save();
+              }
+
+              private int contentX() {
+                  return wx + SIDEBAR + 4;
+              }
+
+              private int contentW() {
+                  return ww - SIDEBAR - 12;
+              }
+
+              @Override
+              protected void init() {
+                  ww = Math.min(4
